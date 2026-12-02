@@ -6,12 +6,19 @@
     },
     "api/site-check.ts": {
       "maxDuration": 30
+    },
+    "api/workshop-seats.ts": {
+      "maxDuration": 30
     }
   },
   "crons": [
     {
       "path": "/api/site-check",
       "schedule": "0 0 * * *"
+    },
+    {
+      "path": "/api/workshop-seats",
+      "schedule": "30 0 * * *"
     }
   ]
 }

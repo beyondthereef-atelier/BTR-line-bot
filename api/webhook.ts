@@ -1,6 +1,7 @@
 import { messagingApi, validateSignature } from "@line/bot-sdk";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { handlePostback, handleText, handleImage, handleFollow, handleOther } from "../src/flow.js";
+import { isWorkshopSeatPostback, handleWorkshopSeatPostback, isTesterKeyword, handleTesterKeyword } from "../src/workshopSeats.js";
 
 const channelAccessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN ?? "";
 const channelSecret = process.env.LINE_CHANNEL_SECRET ?? "";
@@ -51,6 +52,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
       if (event.type === "follow" && "replyToken" in event) {
         await handleFollow(client, event.source.userId ?? "", event.replyToken);
+      } else if (event.type === "postback" && "replyToken" in event && isWorkshopSeatPostback(event.postback.data)) {
+        // ワークショップ残席お知らせの［この内容で配信する］ボタン（確認する人だけ。src/workshopSeats.ts）
+        await handleWorkshopSeatPostback(event.source.userId ?? "", event.replyToken, event.postback.data);
       } else if (event.type === "postback" && "replyToken" in event) {
         await handlePostback(client, event.source.userId ?? "", event.replyToken, event.postback.data);
       } else if (event.type === "message" && "replyToken" in event) {
@@ -58,7 +62,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         if (markAsReadToken) {
           markAsRead(markAsReadToken);
         }
-        if (event.message.type === "text") {
+        if (event.message.type === "text" && !groupId && isTesterKeyword(event.message.text)) {
+          // 「残席お試し登録」「残席お試し解除」（デジマのメンバー用。src/workshopSeats.ts）
+          await handleTesterKeyword(event.source.userId ?? "", event.replyToken, event.message.text);
+        } else if (event.message.type === "text") {
           await handleText(client, event.source.userId ?? "", event.replyToken, event.message.text, groupId);
         } else if (event.message.type === "image") {
           await handleImage(client, event.source.userId ?? "", event.replyToken, event.message.id);
