@@ -9,6 +9,9 @@
     },
     "api/workshop-seats.ts": {
       "maxDuration": 30
+    },
+    "api/workshop-new.ts": {
+      "maxDuration": 30
     }
   },
   "crons": [
@@ -19,6 +22,10 @@
     {
       "path": "/api/workshop-seats",
       "schedule": "30 0 * * *"
+    },
+    {
+      "path": "/api/workshop-new",
+      "schedule": "0 0 * * *"
     }
   ]
 }
