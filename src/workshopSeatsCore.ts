@@ -1,8 +1,9 @@
 /**
  * ワークショップ残席お知らせ：講座の選び方と、LINE の吹き出しの組み立て（通信はしない）
  *
- * 2026-11-05 のデジマMTG で決まった「予約締切日の1週間前に残席がある講座を LINE で知らせる」仕組み
- * （2026-12-02 に「開催の7日前」から「予約締切の7日前」に直した）。
+ * 2026-11-05 のデジマMTG で決まった「予約締切の前に、お席のある講座を LINE で知らせる」仕組み。
+ * 2026-12-02 アフターMTG の決定: 予約締切の3日前から・カード1枚だけ（本文なし）・「お席のご用意がございます」・
+ * 残りの数で言葉を変えない・1講座1回・受注期間中も送る。送る前に確認する人が承認するか、全自動かは workshopSeats.ts の isAuto()。
  * 決まりごと（2026-11-20 Tomokoさん）：友だち全員へ／受注期間中も送る／押したらすぐ送る／オンライン講座も対象。
  */
 
@@ -30,7 +31,7 @@ export interface Workshop {
 }
 
 export const SITE = "https://beyondthereef.jp";
-export const WINDOW_DAYS = 7; // 予約締切まで7日以内
+export const WINDOW_DAYS = 3; // 予約締切まで3日以内（2026-12-02 アフターMTG）
 export const MAX_PER_SEND = 3; // 1回の配信に入れる講座の数（吹き出しの数）
 
 const WEEK = ["日", "月", "火", "水", "木", "金", "土"];
@@ -117,7 +118,7 @@ function imageUrl(p: ShopProduct): string | null {
   return https + (https.includes("?") ? "&" : "?") + "width=1040";
 }
 
-/** 予約締切まで7日以内（締切の当日まで）で、申し込める講座を締切の近い順に */
+/** 予約締切まで WINDOW_DAYS 日以内（締切の当日まで）で、申し込める講座を締切の近い順に */
 export function pickWorkshops(products: ShopProduct[], today: string, windowDays = WINDOW_DAYS): Workshop[] {
   const rows: Workshop[] = [];
   for (const p of products) {
@@ -151,13 +152,9 @@ export function pickWorkshops(products: ShopProduct[], today: string, windowDays
 const NAVY = "#1F2A44";
 const ACCENT = "#B5651D";
 
-/** お客様に届く本文（どの講座でも同じ文。2026-12-02 Tomokoさん「あ」） */
-export const INTRO =
-  "ご予約の締切が近づいているワークショップに、まだお席がございます🧶\n\n気になっていらした皆さま、よろしければご一緒に編みませんか？😊";
-
-/** お客様に届く形そのもの（本文1つ＋講座の数だけカード。最大4つ） */
+/** お客様に届く形そのもの（講座の数だけカード。本文の吹き出しは付けない＝2026-12-02 アフターMTG） */
 export function customerMessages(ws: Workshop[]): Record<string, unknown>[] {
-  return [{ type: "text", text: INTRO }, ...ws.map(customerBubble)];
+  return ws.map(customerBubble);
 }
 
 /** お客様に届く吹き出し（1講座＝1つ） */
@@ -165,7 +162,7 @@ export function customerBubble(w: Workshop): Record<string, unknown> {
   const link = withUtm(w.url, w.date);
   const when = `${w.multi ? "初回 " : ""}${w.dateLabel}${w.online ? "・オンライン" : ""}`;
   const body: Record<string, unknown>[] = [
-    { type: "text", text: "残席あります", size: "sm", weight: "bold", color: ACCENT },
+    { type: "text", text: "お席のご用意がございます", size: "sm", weight: "bold", color: ACCENT },
     { type: "text", text: when, size: "lg", weight: "bold", color: NAVY, wrap: true },
     { type: "text", text: w.name, size: "md", wrap: true, color: "#333333" },
     ...(w.level ? [{ type: "text", text: `難易度 ${w.level}`, size: "sm", color: "#333333", margin: "sm" }] : []),
@@ -194,24 +191,24 @@ export function customerBubble(w: Workshop): Record<string, unknown> {
   }
   return {
     type: "flex",
-    altText: `【残席あります】${w.dateLabel} ${w.name}`.slice(0, 400),
+    altText: `【お席のご用意がございます】${w.dateLabel} ${w.name}`.slice(0, 400),
     contents: bubble,
   };
 }
 
-/** Tomokoさんにだけ届く確認（見出し＋お客様に届く形そのもの＋ボタン） */
+/** 確認する人にだけ届く見本（見出し＋お客様に届く形そのもの＋ボタン）。最大5つ＝LINE の1回の上限に収まる */
 export function previewMessages(ws: Workshop[], id: string, test: boolean): Record<string, unknown>[] {
   const list = ws.map((w) => `・${w.dateLabel} ${w.name}（締切 ${w.deadlineLabel}）`).join("\n");
   const head =
     (test ? "【試し】押しても、Tomokoさんとお試しの宛先の人にだけ届きます\n" : "") +
-    `【残席お知らせの確認】\n予約締切まで1週間を切って、残席のある講座が${ws.length}件あります\n${list}\n\nこの下が、友だち全員に届く形です`;
+    `【お席のお知らせの確認】\n予約締切まで3日を切って、お席のある講座が${ws.length}件あります\n${list}\n\nこの下が、友だち全員に届く形です`;
   const kind = test ? "test" : "send";
   return [
     { type: "text", text: head.slice(0, 4900) },
     ...customerMessages(ws),
     {
       type: "template",
-      altText: "残席お知らせの配信の確認",
+      altText: "お席のお知らせの配信の確認",
       template: {
         type: "buttons",
         text: test ? "【試し】お試しの宛先にだけ届けますか？" : "この内容で友だち全員に配信しますか？",

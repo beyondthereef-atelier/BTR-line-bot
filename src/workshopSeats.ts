@@ -1,5 +1,5 @@
 import { Redis } from "@upstash/redis";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import {
   SITE,
   MAX_PER_SEND,
@@ -13,20 +13,22 @@ import {
 } from "./workshopSeatsCore.js";
 
 /**
- * ワークショップ残席お知らせ（2026-11-20〜）
+ * ワークショップのお席のお知らせ（2026-11-20〜。2026-12-05 に 12/2 アフターMTG の中身で作り直し）
  *
- * 1. 毎朝 Vercel Cron が runDaily() を呼ぶ。予約締切まで1週間以内で残席のある講座を探し、
- *    見つかったら Tomokoさん（確認する人）にだけ、お客様に届く形の見本と［この内容で配信する］ボタンを送る。
- * 2. Tomokoさんがボタンを押すと handleWorkshopSeatPostback() が呼ばれ、友だち全員に配信する（broadcast）。
- *    配信の最終ボタンを押すのは Tomokoさん（BTR の決まり）。
- * 3. 1つの講座は1回だけ知らせる（配信した・送らないを選んだ講座はもう聞かない）。
- *    返事がない講座は、次の朝にもう一度聞く。押した時に満席になっていた講座は送らない。
+ * 中身: 予約締切まで3日以内で申し込める講座を、カード1枚ずつ（本文なし・「お席のご用意がございます」）友だち全員へ。1講座1回。受注期間中も送る。
  *
- * 確認する人は環境変数 WORKSHOP_SEAT_APPROVER（無ければサイト見張りの通知先 SITE_CHECK_NOTIFY_TO）。
- * 試し: /api/workshop-seats?test=1&days=60 → 押しても Tomokoさんとお試しの宛先の人にだけ届く。記録も付けない。
+ * 送り方は2つ（環境変数 WORKSHOP_SEAT_AUTO）。
+ *  - 承認してから（ふだん。WORKSHOP_SEAT_AUTO が "1" でない時。2026-12-05 Tomokoさん「最初は不安なので私が承認したら全員に」）:
+ *    毎朝9:30、確認する人（Tomokoさん）に見本と［この内容で配信する］が届く → 押すとすぐ友だち全員へ。
+ *    押さなかった講座は、締切まで毎朝もう一度届く。押した時に満席・締切になっていた講座は送らない。
+ *  - 全自動（WORKSHOP_SEAT_AUTO=1。12/2 アフターMTG の決定）: ボタンなしで毎朝9:30 に友だち全員へ。配信したら確認する人に知らせる。
  *
- * お試しの宛先（2026-12-02〜）: デジマのメンバーが公式LINEに「残席お試し登録」と送る → Tomokoさんに［登録する］ボタン
- * → 押した人だけ登録。「残席お試し解除」で外れる。お客様が送っても、Tomokoさんが押さなければ登録されない。
+ * 確認する人は環境変数 WORKSHOP_SEAT_APPROVER（無ければ SITE_CHECK_NOTIFY_TO）。
+ * 試し: /api/workshop-seats?test=1&days=60 → 確認する人とお試しの宛先の人にだけ届く。記録も付けない。5分に1回まで。
+ * 本番の見回りは、日本時間 9〜10時台だけ動く（夜中などに入口の URL を誰かが開いても動かない）。
+ *
+ * お試しの宛先（2026-12-02〜）: デジマのメンバーが公式LINEに「残席お試し登録」と送る → 確認する人に［登録する］ボタン
+ * → 押した人だけ登録。「残席お試し解除」で外れる。
  */
 
 const kv = new Redis({
@@ -37,8 +39,9 @@ const kv = new Redis({
 const K = {
   pending: (id: string) => `wsseat:pending:${id}`,
   lock: (id: string) => `wsseat:lock:${id}`,
-  done: (handle: string) => `wsseat:done:${handle}`,
   asked: (handle: string) => `wsseat:asked:${handle}`,
+  done: (handle: string) => `wsseat:done:${handle}`,
+  run: (day: string) => `wsseat:run:${day}`,
   nodate: (handle: string) => `wsseat:nodate:${handle}`,
   testLock: "wsseat:testlock",
   testers: "wsseat:testers",
@@ -55,8 +58,19 @@ interface Pending {
   retryKey: string; // 押し直しても LINE 側で1回と数えられるように、見本ごとに同じ値を使う（有効24時間）
 }
 
+/** 全自動か（Vercel の環境変数 WORKSHOP_SEAT_AUTO=1 の時だけ） */
+export function isAuto(): boolean {
+  return process.env.WORKSHOP_SEAT_AUTO === "1";
+}
+
 function approver(): string {
   return process.env.WORKSHOP_SEAT_APPROVER || process.env.SITE_CHECK_NOTIFY_TO || "";
+}
+
+/** 同じ日・同じ講座の配信には同じ鍵を使う（通信が切れて送り直しても、LINE 側で1回と数える） */
+function retryKeyFor(day: string, handles: string[]): string {
+  const h = createHash("sha256").update(`${day}|${handles.join(",")}`).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
 async function line(path: string, body: unknown, headers: Record<string, string> = {}) {
@@ -92,8 +106,91 @@ export async function fetchWorkshopProducts(waits: number[] = [4000, 8000]): Pro
   }
 }
 
-/** 毎朝の見回り */
-export async function runDaily(opts: { test?: boolean; days?: number } = {}) {
+/** 全自動の見回り。test のときは、確認する人とお試しの宛先の人にだけ送る */
+async function runAuto(opts: { test?: boolean; days?: number } = {}) {
+  const test = !!opts.test;
+  const to = approver();
+  const today = todayJst();
+  const tell = async (text: string) => {
+    if (to) await line("push", { to, messages: [{ type: "text", text: text.slice(0, 4900) }] });
+  };
+
+  if (test) {
+    if (!to) return { ok: false, reason: "確認する人の LINE が設定されていません" };
+    // 入口の URL は誰でも開けるので、試しは5分に1回まで
+    if (!(await kv.set(K.testLock, 1, { nx: true, ex: 300 }))) return { ok: false, reason: "試しは5分に1回までです" };
+  } else if (!(await kv.set(K.run(today), 1, { nx: true, ex: 20 * 3600 }))) {
+    return { ok: true, reason: "今日の見回りは済んでいます" };
+  }
+
+  let products: ShopProduct[];
+  try {
+    products = await fetchWorkshopProducts();
+  } catch (e) {
+    if (!test) {
+      await kv.del(K.run(today));
+      // 黙って終わると、その日の知らせが抜けたことに気づけないので一言だけ
+      await tell(`【お席のお知らせの見回り】${String(e).replace(/^Error: /, "")}。明日の朝にもう一度見ます`);
+    }
+    return { ok: false, reason: String(e) };
+  }
+  if (!test) {
+    for (const p of unreadable(products, today)) {
+      if (!(await kv.set(K.nodate(p.handle), 1, { nx: true, ex: 30 * DAY }))) continue;
+      await tell(`【お席のお知らせの見回り】予約締切の日が読み取れない講座があります。商品説明の「締め切り日」を確かめてください\n${p.title.slice(0, 80)}`);
+    }
+  }
+  const all = pickWorkshops(products, today, test && opts.days ? opts.days : WINDOW_DAYS);
+  const fresh: typeof all = [];
+  for (const w of all) if (test || !(await kv.get(K.done(w.handle)))) fresh.push(w);
+  const ws = fresh.slice(0, MAX_PER_SEND);
+  if (ws.length === 0) return { ok: true, found: all.length, sent: 0 };
+
+  const messages = customerMessages(ws);
+  const names = ws.map((w) => `・${w.dateLabel} ${w.name}（締切 ${w.deadlineLabel}）`).join("\n");
+  const handles = ws.map((w) => w.handle);
+
+  if (test) {
+    const testers = ((await kv.smembers(K.testers)) as string[]).filter((u) => u !== to);
+    const r = testers.length
+      ? await line("multicast", { to: [to, ...testers], messages })
+      : await line("push", { to, messages });
+    if (!r.ok) return { ok: false, reason: `試しを送れませんでした ${r.status} ${r.text}` };
+    await tell(`【試し】Tomokoさん${testers.length ? `と、お試しの宛先の${testers.length}人` : ""}にだけ届けました（お客様には届いていません）\n${names}`);
+    return { ok: true, found: all.length, sent: ws.length, test: true, handles };
+  }
+
+  // 友だち全員へ。通信が切れたら同じ鍵で1回だけ送り直す（409＝もう受け付けている＝届いている）
+  const key = retryKeyFor(today, handles);
+  let r: Awaited<ReturnType<typeof line>> | null = null;
+  for (let i = 0; i < 2 && !r; i++) {
+    try {
+      r = await line("broadcast", { messages }, { "X-Line-Retry-Key": key });
+    } catch {
+      r = null;
+      await sleep(3000);
+    }
+  }
+  if (r && r.status === 409) r = { ...r, ok: true };
+  if (!r) {
+    // 届いたかどうか分からない。2回送らないように、配信済みとして扱い、確かめてもらう
+    for (const h of handles) await kv.set(K.done(h), "unknown", { ex: 60 * DAY });
+    await tell(`【お席のお知らせ】配信の途中で通信が切れました。届いたかどうか、LINE の管理画面で確かめてください（もう一度は送りません）\n${names}`);
+    return { ok: false, reason: "通信が切れました", handles };
+  }
+  if (!r.ok) {
+    await tell(`【お席のお知らせ】配信できませんでした（${r.status}）。明日の朝にもう一度送ります\n${r.text}\n${names}`);
+    return { ok: false, reason: `配信できませんでした ${r.status} ${r.text}`, handles };
+  }
+  for (const h of handles) await kv.set(K.done(h), "sent", { ex: 60 * DAY });
+  await kv.lpush(K.log, JSON.stringify({ at: new Date().toISOString(), handles, requestId: r.requestId }));
+  await kv.ltrim(K.log, 0, 199);
+  await tell(`【お席のお知らせ】友だち全員に配信しました（${ws.length}件）\n${names}`);
+  return { ok: true, found: all.length, sent: ws.length, handles };
+}
+
+/** 承認してからの見回り: 確認する人に見本とボタンを送る */
+async function runApproval(opts: { test?: boolean; days?: number } = {}) {
   const test = !!opts.test;
   const to = approver();
   if (!to) return { ok: false, reason: "確認する人の LINE が設定されていません" };
@@ -106,13 +203,13 @@ export async function runDaily(opts: { test?: boolean; days?: number } = {}) {
     products = await fetchWorkshopProducts();
   } catch (e) {
     // 黙って終わると、その日の知らせが抜けたことに気づけないので一言だけ
-    if (!test) await line("push", { to, messages: [{ type: "text", text: `【残席お知らせの見回り】${String(e).replace(/^Error: /, "")}。明日の朝にもう一度見ます` }] });
+    if (!test) await line("push", { to, messages: [{ type: "text", text: `【お席のお知らせの見回り】${String(e).replace(/^Error: /, "")}。明日の朝にもう一度見ます` }] });
     return { ok: false, reason: String(e) };
   }
   if (!test) {
     for (const p of unreadable(products, todayJst())) {
       if (!(await kv.set(K.nodate(p.handle), 1, { nx: true, ex: 30 * DAY }))) continue;
-      await line("push", { to, messages: [{ type: "text", text: `【残席お知らせの見回り】予約締切の日が読み取れない講座があります。商品説明の「締め切り日」を確かめてください\n${p.title.slice(0, 80)}` }] });
+      await line("push", { to, messages: [{ type: "text", text: `【お席のお知らせの見回り】予約締切の日が読み取れない講座があります。商品説明の「締め切り日」を確かめてください\n${p.title.slice(0, 80)}` }] });
     }
   }
   const all = pickWorkshops(products, todayJst(), test && opts.days ? opts.days : WINDOW_DAYS);
@@ -136,6 +233,11 @@ export async function runDaily(opts: { test?: boolean; days?: number } = {}) {
     for (const w of ws) await kv.set(K.asked(w.handle), 1, { ex: 20 * 3600 });
   }
   return { ok: true, found: all.length, asked: ws.length, id, handles: pending.handles };
+}
+
+/** 毎朝の見回り */
+export async function runDaily(opts: { test?: boolean; days?: number } = {}) {
+  return isAuto() ? runAuto(opts) : runApproval(opts);
 }
 
 const JOIN_WORD = "残席お試し登録";
@@ -243,7 +345,7 @@ export async function handleWorkshopSeatPostback(userId: string, replyToken: str
   }
   const pending = await kv.get<Pending>(K.pending(id));
   if (!pending) {
-    await reply("この確認は期限が切れました（1日）。次の朝にもう一度届きます");
+    await reply("この確認は期限が切れました（1日）。締切の前なら、次の朝にもう一度届きます");
     return;
   }
 
@@ -269,7 +371,7 @@ export async function handleWorkshopSeatPostback(userId: string, replyToken: str
     products = await fetchWorkshopProducts([2000]);
   } catch {
     await kv.del(K.lock(id));
-    await reply("公式サイトが混んでいて残席を確かめられませんでした。少し待ってもう一度押してください");
+    await reply("公式サイトが混んでいて、お席を確かめられませんでした。少し待ってもう一度押してください");
     return;
   }
   const ws = pickWorkshops(products, todayJst(), 60).filter((w) => open.includes(w.handle));
