@@ -19,7 +19,7 @@ function fromCron(req: IncomingMessage): boolean {
 }
 
 function keyOk(req: IncomingMessage): boolean {
-  const key = process.env.WORKSHOP_NEW_KEY ?? "";
+  const key = (process.env.WORKSHOP_NEW_KEY ?? "").trim(); // 貼り付けた時の改行は外す
   const got = String(req.headers["authorization"] ?? "").replace(/^Bearer\s+/i, "");
   if (key.length < 24 || got.length !== key.length) return false;
   return timingSafeEqual(Buffer.from(got), Buffer.from(key));
